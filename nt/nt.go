@@ -3,6 +3,7 @@ package nt
 import (
 	"context"
 	"fmt"
+	"net"
 	"regexp"
 	"strconv"
 	"strings"
@@ -372,7 +373,7 @@ func tracert(f fastTrace.FastTracer, ispCollection fastTrace.ISPCollection) []st
 }
 
 // tracert_v6
-func tracert_v6(f fastTrace.FastTracer, ispCollection fastTrace.ISPCollection) []string {
+func tracert_v6(ctx context.Context, f fastTrace.FastTracer, ispCollection fastTrace.ISPCollection, geo ipgeo.Source) []string {
 	defer func() {
 		if r := recover(); r != nil {
 			if model.EnableLoger {
@@ -382,9 +383,16 @@ func tracert_v6(f fastTrace.FastTracer, ispCollection fastTrace.ISPCollection) [
 			// 不要让panic导致程序退出，仅记录日志
 		}
 	}()
+	if ispCollection.IPv6 == "" {
+		message := "IPv6 route target unavailable"
+		if f.ParamsFastTrace.Lang == "cn" {
+			message = "无可用的 IPv6 路由目标"
+		}
+		return []string{message}
+	}
 	buffer := &OutputBuffer{}
 	buffer.Add(fmt.Sprintf("traceroute to %s, %d hops max, %d byte packets", ispCollection.IPv6, f.ParamsFastTrace.MaxHops, f.ParamsFastTrace.PktSize))
-	ip, err := util.DomainLookUp(ispCollection.IPv6, "6", "", true)
+	ip, err := util.DomainLookUpWithContext(ctx, ispCollection.IPv6, "6", "", true)
 	if err != nil {
 		if model.EnableLoger {
 			InitLogger()
@@ -394,6 +402,7 @@ func tracert_v6(f fastTrace.FastTracer, ispCollection fastTrace.ISPCollection) [
 		return buffer.GetAll()
 	}
 	var conf = trace.Config{
+		Context:          ctx,
 		BeginHop:         1,
 		DstIP:            ip,
 		DstPort:          80,
@@ -404,7 +413,7 @@ func tracert_v6(f fastTrace.FastTracer, ispCollection fastTrace.ISPCollection) [
 		AlwaysWaitRDNS:   f.ParamsFastTrace.AlwaysWaitRDNS,
 		PacketInterval:   50,
 		TTLInterval:      50,
-		IPGeoSource:      ipgeo.GetSource(ipgeo.NextTraceAPIProvider),
+		IPGeoSource:      geo,
 		Timeout:          time.Duration(1000) * time.Millisecond,
 		SrcAddr:          f.ParamsFastTrace.SrcAddr,
 		PktSize:          52,
@@ -431,11 +440,17 @@ func tracert_v6(f fastTrace.FastTracer, ispCollection fastTrace.ISPCollection) [
 		}
 	}
 	// 检查结果是否为空或hop长度为0
-	if res == nil || len(res.Hops) == 0 {
+	if ctx.Err() == nil && (res == nil || len(res.Hops) == 0) {
 		if model.EnableLoger {
 			buffer.Add("No results, retrying...")
 		}
-		time.Sleep(3 * time.Second)
+		timer := time.NewTimer(3 * time.Second)
+		defer timer.Stop()
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			return buffer.GetAll()
+		}
 		res, err = trace.Traceroute(f.TracerouteMethod, conf)
 		if err != nil {
 			errMsg := err.Error()
@@ -458,7 +473,7 @@ func tracert_v6(f fastTrace.FastTracer, ispCollection fastTrace.ISPCollection) [
 }
 
 // processTarget 处理单个目标的追踪
-func processTarget(ft fastTrace.FastTracer, target fastTrace.ISPCollection, testType string, index int, resultChan chan<- TraceResult) {
+func processTarget(ctx context.Context, ft fastTrace.FastTracer, target fastTrace.ISPCollection, testType string, geo ipgeo.Source, index int, resultChan chan<- TraceResult) {
 	defer func() {
 		if r := recover(); r != nil {
 			if model.EnableLoger {
@@ -483,7 +498,7 @@ func processTarget(ft fastTrace.FastTracer, target fastTrace.ISPCollection, test
 		allOutput = append(allOutput, output...)
 		// IPv6
 		allOutput = append(allOutput, fmt.Sprintf(Yellow("%s - "), fmt.Sprintf("%s - ICMP v6", target.ISPName)))
-		output = tracert_v6(ft, target)
+		output = tracert_v6(ctx, ft, target, geo)
 		allOutput = append(allOutput, output...)
 	case "ipv4":
 		allOutput = append(allOutput, fmt.Sprintf(Yellow("%s - "), fmt.Sprintf("%s - ICMP v4", target.ISPName)))
@@ -491,7 +506,7 @@ func processTarget(ft fastTrace.FastTracer, target fastTrace.ISPCollection, test
 		allOutput = append(allOutput, output...)
 	case "ipv6":
 		allOutput = append(allOutput, fmt.Sprintf(Yellow("%s - "), fmt.Sprintf("%s - ICMP v6", target.ISPName)))
-		output := tracert_v6(ft, target)
+		output := tracert_v6(ctx, ft, target, geo)
 		allOutput = append(allOutput, output...)
 	}
 	resultChan <- TraceResult{
@@ -504,6 +519,12 @@ func processTarget(ft fastTrace.FastTracer, target fastTrace.ISPCollection, test
 
 // TraceRoute 通过通道返回结果，支持并发处理
 func TraceRoute(language, location, testType string, resultChan chan<- TraceResult) {
+	TraceRouteContext(context.Background(), language, location, testType, false, resultChan)
+}
+
+// TraceRouteContext allows IPv6-only callers to keep tracing without GeoIP
+// when the NextTrace API fails to connect on their available address family.
+func TraceRouteContext(ctx context.Context, language, location, testType string, ipv6Only bool, resultChan chan<- TraceResult) {
 	defer func() {
 		if r := recover(); r != nil {
 			if model.EnableLoger {
@@ -513,6 +534,12 @@ func TraceRoute(language, location, testType string, resultChan chan<- TraceResu
 		}
 		close(resultChan)
 	}()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		return
+	}
 	if language == "zh" || language == "" {
 		language = "cn"
 	} else if language != "en" {
@@ -523,6 +550,9 @@ func TraceRoute(language, location, testType string, resultChan chan<- TraceResu
 			Index:    0,
 		}
 		return
+	}
+	if ipv6Only {
+		testType = "ipv6"
 	}
 	var TL []fastTrace.ISPCollection
 	switch location {
@@ -548,12 +578,33 @@ func TraceRoute(language, location, testType string, resultChan chan<- TraceResu
 		}
 		return
 	}
-	if apiInfo := prepareNextTraceAPIInfo(); apiInfo != "" {
+	var wsHandle *wshandle.WsConn
+	var apiInfo string
+	geo := ipgeo.GetSource(ipgeo.NextTraceAPIProvider)
+	if ipv6Only {
+		wsHandle, apiInfo = connectIPv6GeoAPI(ctx)
+		if wsHandle == nil {
+			geo = ipgeo.GetSource("DISABLE-GEOIP")
+			apiInfo = "[NextTrace API] IPv6 GeoIP unavailable"
+			if language == "cn" {
+				apiInfo = "[NextTrace API] IPv6 地理信息不可用"
+			}
+		}
+	} else {
+		apiInfo = nextTraceAPIInfo(ctx)
+	}
+	if apiInfo != "" {
 		resultChan <- TraceResult{
 			ISPName: "NextTrace API",
 			Output:  []string{apiInfo},
 			Index:   -1,
 		}
+	}
+	if !ipv6Only {
+		wsHandle = wshandle.NewWithContext(ctx)
+	}
+	if wsHandle != nil {
+		defer wsHandle.Close()
 	}
 	pFastTrace := fastTrace.ParamsFastTrace{
 		SrcDev:         "",
@@ -566,20 +617,10 @@ func TraceRoute(language, location, testType string, resultChan chan<- TraceResu
 		PktSize:        52,
 	}
 	ft := fastTrace.FastTracer{ParamsFastTrace: pFastTrace}
-	// 创建 wsHandle（内部会启动 goroutine）
-	// 注意：不设置 Interrupt 字段以避免数据竞争
-	// wshandle 库内部的 goroutine 会在启动时读取 Interrupt 字段
-	// 如果在 New() 之后设置会导致数据竞争
-	wsHandle := wshandle.New()
-	defer func() {
-		if wsHandle.Conn != nil {
-			wsHandle.Conn.Close()
-		}
-	}()
 	ft.TracerouteMethod = trace.ICMPTrace
 	const maxConcurrent = 3
 	totalTargets := len(TL)
-	for i := 0; i < totalTargets; i += maxConcurrent {
+	for i := 0; i < totalTargets && ctx.Err() == nil; i += maxConcurrent {
 		end := i + maxConcurrent
 		if end > totalTargets {
 			end = totalTargets
@@ -590,7 +631,7 @@ func TraceRoute(language, location, testType string, resultChan chan<- TraceResu
 			wg.Add(1)
 			go func(index int, target fastTrace.ISPCollection) {
 				defer wg.Done()
-				processTarget(ft, target, testType, index, batchResultChan)
+				processTarget(ctx, ft, target, testType, geo, index, batchResultChan)
 			}(j, TL[j])
 		}
 		go func() {
@@ -616,9 +657,13 @@ func TraceRoute(language, location, testType string, resultChan chan<- TraceResu
 }
 
 func prepareNextTraceAPIInfo() string {
+	return nextTraceAPIInfo(context.Background())
+}
+
+func nextTraceAPIInfo(ctx context.Context) string {
 	ip := util.GetFastIPCache()
 	if ip == "" {
-		selected, err := util.GetFastIPWithContext(context.Background(), "api.nxtrace.org", "443", false)
+		selected, err := util.GetFastIPWithContext(ctx, "api.nxtrace.org", "443", false)
 		if err == nil {
 			ip = selected
 		}
@@ -638,4 +683,26 @@ func prepareNextTraceAPIInfo() string {
 		parts = append(parts, node)
 	}
 	return strings.Join(parts, " - ")
+}
+
+func connectIPv6GeoAPI(ctx context.Context) (*wshandle.WsConn, string) {
+	probeCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
+	defer cancel()
+	apiInfo := nextTraceAPIInfo(probeCtx)
+	ip := net.ParseIP(strings.Trim(util.GetFastIPCache(), "[]"))
+	if (ip == nil || ip.To4() != nil) && util.GetProxy() == nil {
+		return nil, ""
+	}
+	if probeCtx.Err() != nil {
+		return nil, ""
+	}
+	ws := wshandle.NewWithContextAsync(ctx)
+	if ws == nil {
+		return nil, ""
+	}
+	if ws.WaitUntilConnected(probeCtx) != nil {
+		ws.Close()
+		return nil, ""
+	}
+	return ws, apiInfo
 }

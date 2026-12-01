@@ -20,7 +20,7 @@ type ParamsFastTrace struct {
 	DontFragment   bool
 }
 
-var NextTraceVersion = "v0.0.27"
+var NextTraceVersion = "v0.0.28"
 
 var EnableLoger = false
 

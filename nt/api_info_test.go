@@ -57,3 +57,17 @@ func TestPrepareNextTraceAPIInfoKeepsUsefulCachedIPWithoutMetadata(t *testing.T)
 		t.Fatalf("API info = %q, want %q", got, want)
 	}
 }
+
+func TestIPv6RouteDoesNotConnectToCachedIPv4GeoAPI(t *testing.T) {
+	oldIP, oldMeta := util.GetFastIPCache(), util.GetFastIPMetaCache()
+	oldProxy := util.EnvProxyURL
+	t.Cleanup(func() {
+		util.SetFastIPCacheState(oldIP, oldMeta)
+		util.EnvProxyURL = oldProxy
+	})
+	util.SetFastIPCacheState("203.0.113.7", util.FastIPMeta{})
+	util.EnvProxyURL = ""
+	if ws, info := connectIPv6GeoAPI(context.Background()); ws != nil || info != "" {
+		t.Fatalf("IPv6-only GeoIP probe selected the cached IPv4 address: %q", info)
+	}
+}
